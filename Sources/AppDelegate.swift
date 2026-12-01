@@ -1,0 +1,411 @@
+import AVFoundation
+import AppKit
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var window: NSWindow!
+    private var controller: CaptureController!
+    private var preview: PreviewView!
+    private var controls: NSStackView!
+    private var modes: NSSegmentedControl!
+    private let stateLabel = NSTextField(labelWithString: "Starting…")
+    private let meterLabel = NSTextField(labelWithString: "FPS —")
+    private let warning = NSTextField(wrappingLabelWithString: "Waiting for video…")
+    private var timer: Timer?
+    private var running = false
+    private var state = "Starting…"
+    private var selectedMode: Mode = .fast
+    private var hideControls = false
+    private var keyMonitor: Any?
+    private let toast = NSTextField(labelWithString: "")
+    private var toastHide: DispatchWorkItem?
+    private var savedFrames: [URL] = []
+    // In-app saved-frame viewer, overlaid on the (still running) live preview.
+    private let frameViewer = NSView()
+    private let frameImage = NSImageView()
+    private let frameCaption = NSTextField(labelWithString: "")
+    private var lastFrameButton: NSButton!
+    private var browse: [URL] = []
+    private var browseIndex = 0
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        func value(_ key: String) -> String? {
+            guard let i = args.firstIndex(of: key), i + 1 < args.count else { return nil }
+            return args[i + 1]
+        }
+        controller = CaptureController(
+            deviceID: value("--device-id"), deviceName: value("--device-name"),
+            settleSeconds: value("--settle-seconds").flatMap(Double.init) ?? 20)
+        if let dir = value("--frames-dir") {
+            controller.meter.lastFrame.directory = URL(
+                fileURLWithPath: (dir as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        makeWindow()
+        makeMenu()
+        updateLastFrameButton()
+        controller.onState = { [weak self] message, running in
+            guard let self = self else { return }
+            self.state = message
+            self.running = running
+            self.refresh()
+        }
+        controller.meter.lastFrame.onSaved = { [weak self] urls in self?.lastFrameSaved(urls) }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self, event.window === self.window,
+                event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+            else { return event }
+            if !self.frameViewer.isHidden {
+                switch event.keyCode {
+                case 53:
+                    self.closeFrameViewer()
+                    return nil  // Esc
+                case 123:
+                    self.stepFrame(-1)
+                    return nil  // ← newer
+                case 124:
+                    self.stepFrame(1)
+                    return nil  // → older
+                default: break
+                }
+            }
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "f":
+                self.fullscreen()
+                return nil
+            case "h":
+                self.toggleControls()
+                return nil
+            case "l":
+                self.toggleFrameViewer()
+                return nil
+            default: return event
+            }
+        }
+        let uiTimer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(uiTimer, forMode: .common)
+        timer = uiTimer
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        controller.start()
+    }
+    private func makeWindow() {
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 680),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        window.title = "UVC_Viewer · Caddx Ascent"
+        window.minSize = NSSize(width: 680, height: 360)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.delegate = self
+        window.center()
+        let root = NSView()
+        window.contentView = root
+        preview = PreviewView(session: controller.session)
+        preview.setLive(false)
+        modes = NSSegmentedControl(
+            labels: Mode.allCases.map { $0.title }, trackingMode: .selectOne,
+            target: self, action: #selector(modeChanged(_:)))
+        modes.selectedSegment = 0
+        let reconnect = NSButton(title: "Reconnect", target: self, action: #selector(reconnectCamera))
+        let full = NSButton(title: "Full Screen", target: self, action: #selector(fullscreen))
+        lastFrameButton = NSButton(title: "Last Frame", target: self, action: #selector(toggleFrameViewer))
+        lastFrameButton.imagePosition = .imageLeading
+        lastFrameButton.imageScaling = .scaleProportionallyDown
+        lastFrameButton.toolTip = "Show the last saved frame (L)"
+        meterLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        meterLabel.setContentHuggingPriority(.required, for: .horizontal)
+        stateLabel.font = .systemFont(ofSize: 11)
+        stateLabel.textColor = .secondaryLabelColor
+        stateLabel.lineBreakMode = .byTruncatingTail
+        stateLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let spacer = NSView()
+        let toolbar = NSStackView(views: [modes, reconnect, full, lastFrameButton, spacer, meterLabel])
+        toolbar.orientation = .horizontal
+        toolbar.alignment = .centerY
+        toolbar.spacing = 8
+        toolbar.setHuggingPriority(.defaultLow, for: .horizontal)
+        controls = NSStackView(views: [toolbar, stateLabel])
+        controls.orientation = .vertical
+        controls.alignment = .leading
+        controls.spacing = 5
+        controls.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        toolbar.widthAnchor.constraint(equalTo: controls.widthAnchor, constant: -24).isActive = true
+        stateLabel.widthAnchor.constraint(equalTo: toolbar.widthAnchor).isActive = true
+        let stack = NSStackView(views: [preview, controls])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+        preview.setContentHuggingPriority(.defaultLow, for: .vertical)
+        preview.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        controls.setContentHuggingPriority(.required, for: .vertical)
+        controls.setContentCompressionResistancePriority(.required, for: .vertical)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: root.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            preview.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            controls.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        warning.textColor = .white
+        warning.font = .systemFont(ofSize: 17, weight: .medium)
+        warning.alignment = .center
+        warning.maximumNumberOfLines = 0
+        warning.translatesAutoresizingMaskIntoConstraints = false
+        preview.addSubview(warning)
+        NSLayoutConstraint.activate([
+            warning.centerXAnchor.constraint(equalTo: preview.centerXAnchor),
+            warning.centerYAnchor.constraint(equalTo: preview.centerYAnchor),
+            warning.widthAnchor.constraint(lessThanOrEqualTo: preview.widthAnchor, multiplier: 0.85),
+        ])
+        frameViewer.wantsLayer = true
+        frameViewer.layer?.backgroundColor = NSColor.black.cgColor
+        frameViewer.isHidden = true
+        frameViewer.translatesAutoresizingMaskIntoConstraints = false
+        frameImage.imageScaling = .scaleProportionallyUpOrDown
+        frameImage.translatesAutoresizingMaskIntoConstraints = false
+        // The overlay must never size the preview: an NSImageView's intrinsic size follows its
+        // image (1280×720, or zero when cleared), and at default priorities that collapsed the
+        // preview to zero height inside the window's stack view.
+        for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
+            frameImage.setContentHuggingPriority(.init(1), for: axis)
+            frameImage.setContentCompressionResistancePriority(.init(1), for: axis)
+        }
+        frameCaption.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        frameCaption.textColor = .white
+        frameCaption.font = .systemFont(ofSize: 13, weight: .medium)
+        frameCaption.alignment = .center
+        frameCaption.lineBreakMode = .byTruncatingMiddle
+        frameCaption.drawsBackground = true
+        frameCaption.backgroundColor = NSColor.black.withAlphaComponent(0.6)
+        frameCaption.translatesAutoresizingMaskIntoConstraints = false
+        frameViewer.addSubview(frameImage)
+        frameViewer.addSubview(frameCaption)
+        preview.addSubview(frameViewer)
+        NSLayoutConstraint.activate([
+            frameViewer.leadingAnchor.constraint(equalTo: preview.leadingAnchor),
+            frameViewer.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
+            frameViewer.topAnchor.constraint(equalTo: preview.topAnchor),
+            frameViewer.bottomAnchor.constraint(equalTo: preview.bottomAnchor),
+            frameImage.leadingAnchor.constraint(equalTo: frameViewer.leadingAnchor),
+            frameImage.trailingAnchor.constraint(equalTo: frameViewer.trailingAnchor),
+            frameImage.topAnchor.constraint(equalTo: frameViewer.topAnchor),
+            frameImage.bottomAnchor.constraint(equalTo: frameViewer.bottomAnchor),
+            frameCaption.leadingAnchor.constraint(equalTo: frameViewer.leadingAnchor),
+            frameCaption.trailingAnchor.constraint(equalTo: frameViewer.trailingAnchor),
+            frameCaption.bottomAnchor.constraint(equalTo: frameViewer.bottomAnchor, constant: -8),
+        ])
+        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(openFrameInPreview))
+        doubleClick.numberOfClicksRequired = 2
+        frameViewer.addGestureRecognizer(doubleClick)
+
+        toast.addGestureRecognizer(
+            NSClickGestureRecognizer(target: self, action: #selector(toggleFrameViewer)))
+        toast.textColor = .white
+        toast.font = .systemFont(ofSize: 15, weight: .semibold)
+        toast.alignment = .center
+        toast.maximumNumberOfLines = 2
+        toast.drawsBackground = true
+        toast.backgroundColor = NSColor.black.withAlphaComponent(0.65)
+        toast.wantsLayer = true
+        toast.layer?.cornerRadius = 8
+        toast.layer?.masksToBounds = true
+        toast.isHidden = true
+        toast.translatesAutoresizingMaskIntoConstraints = false
+        preview.addSubview(toast)
+        NSLayoutConstraint.activate([
+            toast.centerXAnchor.constraint(equalTo: preview.centerXAnchor),
+            toast.topAnchor.constraint(equalTo: preview.topAnchor, constant: 24),
+            toast.widthAnchor.constraint(lessThanOrEqualTo: preview.widthAnchor, multiplier: 0.85),
+        ])
+    }
+    private func lastFrameSaved(_ urls: [URL]) {
+        guard let first = urls.first else {
+            showToast("Link lost — could not save the last frame (see Console)")
+            return
+        }
+        savedFrames = urls
+        updateLastFrameButton()
+        if frameViewer.isHidden {
+            showToast("Link lost — last frame saved · press L or click to view\n\(first.lastPathComponent)")
+        } else {
+            showBrowsed(reload: true)
+        }
+        refresh()
+    }
+    private func savedImages() -> [URL] {
+        let dir = controller.meter.lastFrame.directory
+        let files =
+            (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        // Names embed "yyyy-MM-dd HH.mm.ss", so descending name order = newest event first,
+        // each event's last frame before its "(1s before)" partner.
+        return files.filter {
+            $0.lastPathComponent.hasPrefix("Link lost ") && $0.pathExtension.lowercased() == "jpg"
+        }
+        .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+    private func updateLastFrameButton() {
+        let newest = savedImages().first
+        lastFrameButton.isEnabled = newest != nil
+        lastFrameButton.image = newest.flatMap { NSImage(contentsOf: $0) }.map { full in
+            NSImage(size: NSSize(width: 32, height: 18), flipped: false) { rect in
+                full.draw(in: rect)
+                return true
+            }
+        }
+    }
+    @objc private func toggleFrameViewer() {
+        if !frameViewer.isHidden {
+            closeFrameViewer()
+            return
+        }
+        guard showBrowsed(reload: true) else {
+            showToast("No saved frames yet")
+            return
+        }
+        frameViewer.isHidden = false
+        toast.isHidden = true
+        refresh()
+    }
+    private func closeFrameViewer() {
+        frameViewer.isHidden = true
+        frameImage.image = nil
+        refresh()
+    }
+    private func stepFrame(_ delta: Int) {
+        guard !browse.isEmpty else { return }
+        browseIndex = min(max(browseIndex + delta, 0), browse.count - 1)
+        showBrowsed()
+    }
+    @discardableResult private func showBrowsed(reload: Bool = false) -> Bool {
+        if reload {
+            browse = savedImages()
+            browseIndex = 0
+        }
+        guard browse.indices.contains(browseIndex) else { return false }
+        let url = browse[browseIndex]
+        frameImage.image = NSImage(contentsOf: url)
+        frameCaption.stringValue =
+            "SAVED FRAME \(browseIndex + 1)/\(browse.count)  ·  \(url.deletingPathExtension().lastPathComponent)"
+            + "  ·  ← newer  → older  ·  Esc / L: live  ·  double-click: Preview"
+        return true
+    }
+    @objc private func openFrameInPreview() {
+        guard !frameViewer.isHidden, browse.indices.contains(browseIndex) else { return }
+        NSWorkspace.shared.open(browse[browseIndex])
+    }
+    private func showToast(_ text: String) {
+        toast.stringValue = "  \(text.replacingOccurrences(of: "\n", with: "  \n  "))  "
+        toast.isHidden = false
+        toastHide?.cancel()
+        let hide = DispatchWorkItem { [weak self] in self?.toast.isHidden = true }
+        toastHide = hide
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: hide)
+    }
+    @objc private func showSavedFrames() {
+        if !savedFrames.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(savedFrames)
+        } else {
+            let dir = controller.meter.lastFrame.directory
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+    }
+    private func makeMenu() {
+        let main = NSMenu()
+        let app = NSMenuItem()
+        main.addItem(app)
+        let appMenu = NSMenu()
+        app.submenu = appMenu
+        appMenu.addItem(
+            withTitle: "Quit UVC_Viewer", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let view = NSMenuItem()
+        main.addItem(view)
+        let viewMenu = NSMenu(title: "View")
+        view.submenu = viewMenu
+        func add(
+            _ title: String, _ selector: Selector, _ key: String,
+            _ modifiers: NSEvent.ModifierFlags = [.command]
+        ) {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.target = self
+            viewMenu.addItem(item)
+        }
+        add("720p / 60 FPS", #selector(selectFast), "1")
+        add("1080p / 30 FPS", #selector(selectHD), "2")
+        add("Reconnect camera", #selector(reconnectCamera), "r")
+        viewMenu.addItem(.separator())
+        add("Toggle Full Screen", #selector(fullscreen), "f", [.command, .control])
+        add("Toggle Controls", #selector(toggleControls), "h", [.command, .shift])
+        viewMenu.addItem(.separator())
+        add("Show Last Frame", #selector(toggleFrameViewer), "l")
+        add("Show Saved Frames in Finder", #selector(showSavedFrames), "s", [.command, .shift])
+        NSApp.mainMenu = main
+    }
+    @objc private func modeChanged(_ sender: NSSegmentedControl) {
+        if let mode = Mode(rawValue: sender.selectedSegment) { setMode(mode) }
+    }
+    @objc private func selectFast() { setMode(.fast) }
+    @objc private func selectHD() { setMode(.hd) }
+    private func setMode(_ mode: Mode) {
+        guard selectedMode != mode else { return }
+        selectedMode = mode
+        modes.selectedSegment = mode.rawValue
+        running = false
+        state = "Switching to \(mode.details)…"
+        refresh()
+        controller.select(mode)
+    }
+    @objc private func reconnectCamera() {
+        running = false
+        state = "Reconnecting…"
+        refresh()
+        controller.reconnect()
+    }
+    @objc private func fullscreen() { window.toggleFullScreen(nil) }
+    @objc private func toggleControls() {
+        hideControls.toggle()
+        controls.isHidden = hideControls
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        hideControls = true
+        controls.isHidden = true
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        hideControls = false
+        controls.isHidden = false
+    }
+    private func refresh() {
+        let reading = controller.meter.reading()
+        let live = running && (reading.age.map { $0 < 0.75 } ?? false)
+        let probeOnly = CommandLine.arguments.contains("--probe-only")
+        preview.setLive(live && !probeOnly)
+        warning.isHidden = (live && !probeOnly) || !frameViewer.isHidden
+        if live && probeOnly {
+            warning.stringValue = "PROBE MODE\nSamples received; preview intentionally disabled"
+        } else if !live {
+            warning.stringValue = running ? "NO LIVE FRAMES\n\(state)" : state
+        }
+        let fps = live ? reading.fps.map { String(format: "%.1f", $0) } ?? "—" : "—"
+        let size = live ? "\(reading.width)×\(reading.height)  ·  " : ""
+        meterLabel.stringValue = "\(size)\(fps) FPS  ·  drop \(reading.dropped)"
+        var status = state
+        if running && !live { status += " · No fresh frames" }
+        if live && (reading.width != selectedMode.width || reading.height != selectedMode.height) {
+            status += " · WARNING: actual frame size differs"
+        }
+        if let saved = savedFrames.first { status += " · Last frame: \(saved.lastPathComponent)" }
+        stateLabel.stringValue = status
+        stateLabel.toolTip = status
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+        if let token = keyMonitor { NSEvent.removeMonitor(token) }
+        controller?.shutdown()
+    }
+}
