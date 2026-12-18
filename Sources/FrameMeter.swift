@@ -47,6 +47,19 @@ final class FrameMeter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lock.unlock()
         if let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) { lastFrame.process(pixels, at: t) }
     }
+    // A picture from a source that is not a capture output (RTPVideoSource). No pixels are
+    // looked at: the last-frame recorder is for the UVC camera's splash screen.
+    func delivered(width: Int32, height: Int32) {
+        let t = now()
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled else { return }
+        self.width = width
+        self.height = height
+        last = t
+        times.append(t)
+        while let first = times.first, t - first > 2.0 { times.removeFirst() }
+    }
     func captureOutput(
         _ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection

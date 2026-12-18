@@ -4,6 +4,11 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private var controller: CaptureController!
+    // --rtp [PORT]: fpvOS's H.265 over RTP in place of the UVC camera. The capture
+    // controller then exists and is never started.
+    private var network: RTPVideoSource?
+    private var osd: OSDOverlay?
+    private var meter: FrameMeter { network?.meter ?? controller.meter }
     private var preview: PreviewView!
     private var controls: NSStackView!
     private var modes: NSSegmentedControl!
@@ -33,6 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let i = args.firstIndex(of: key), i + 1 < args.count else { return nil }
             return args[i + 1]
         }
+        if args.contains("--rtp") {
+            network = RTPVideoSource(
+                port: value("--rtp").flatMap { UInt16($0) } ?? 5600, dumpTo: value("--rtp-dump"))
+        }
         controller = CaptureController(
             deviceID: value("--device-id"), deviceName: value("--device-name"),
             settleSeconds: value("--settle-seconds").flatMap(Double.init) ?? 20)
@@ -43,12 +52,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         makeWindow()
         makeMenu()
         updateLastFrameButton()
-        controller.onState = { [weak self] message, running in
+        let stateChanged: (String, Bool) -> Void = { [weak self] message, running in
             guard let self = self else { return }
             self.state = message
             self.running = running
             self.refresh()
         }
+        controller.onState = stateChanged
+        network?.onState = stateChanged
         controller.meter.lastFrame.onSaved = { [weak self] urls in self?.lastFrameSaved(urls) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self, event.window === self.window,
@@ -78,35 +89,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case "l":
                 self.toggleFrameViewer()
                 return nil
+            case "o":
+                guard let osd = self.osd else { return event }
+                osd.enabled.toggle()
+                osd.refresh()
+                self.showToast(osd.enabled ? "HUD on" : "HUD off")
+                return nil
             default: return event
             }
         }
         let uiTimer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(uiTimer, forMode: .common)
         timer = uiTimer
+        if network != nil {
+            // fpvOS's HUD comes beside the video, on TCP (--osd-port, 0 for none).
+            let port = value("--osd-port").flatMap { UInt16($0) } ?? 5602
+            if port != 0 {
+                osd = OSDOverlay(port: port, layer: preview.overlay)
+                osd?.start()
+            }
+        }
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        controller.start()
+        if !args.contains("--no-activate") { NSApp.activate(ignoringOtherApps: true) }
+        if let network = network { network.start() } else { controller.start() }
     }
     private func makeWindow() {
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
-        window.title = "UVC_Viewer · Caddx Ascent"
+        window.title = network == nil ? "UVC_Viewer · Caddx Ascent" : "UVC_Viewer · fpvOS"
         window.minSize = NSSize(width: 680, height: 360)
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.delegate = self
         window.center()
         let root = NSView()
         window.contentView = root
-        preview = PreviewView(session: controller.session)
+        preview = network.map { PreviewView(layer: $0.display) } ?? PreviewView(session: controller.session)
         preview.setLive(false)
         modes = NSSegmentedControl(
             labels: Mode.allCases.map { $0.title }, trackingMode: .selectOne,
             target: self, action: #selector(modeChanged(_:)))
         modes.selectedSegment = 0
         let reconnect = NSButton(title: "Reconnect", target: self, action: #selector(reconnectCamera))
+        // The camera's modes and its USB connection: not the network stream's.
+        modes.isHidden = network != nil
+        reconnect.isHidden = network != nil
         let full = NSButton(title: "Full Screen", target: self, action: #selector(fullscreen))
         lastFrameButton = NSButton(title: "Last Frame", target: self, action: #selector(toggleFrameViewer))
         lastFrameButton.imagePosition = .imageLeading
@@ -352,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func selectFast() { setMode(.fast) }
     @objc private func selectHD() { setMode(.hd) }
     private func setMode(_ mode: Mode) {
-        guard selectedMode != mode else { return }
+        guard network == nil, selectedMode != mode else { return }
         selectedMode = mode
         modes.selectedSegment = mode.rawValue
         running = false
@@ -361,6 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controller.select(mode)
     }
     @objc private func reconnectCamera() {
+        guard network == nil else { return }
         running = false
         state = "Reconnecting…"
         refresh()
@@ -380,7 +409,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controls.isHidden = false
     }
     private func refresh() {
-        let reading = controller.meter.reading()
+        osd?.refresh()
+        let reading = meter.reading()
         let live = running && (reading.age.map { $0 < 0.75 } ?? false)
         let probeOnly = CommandLine.arguments.contains("--probe-only")
         preview.setLive(live && !probeOnly)
@@ -395,7 +425,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         meterLabel.stringValue = "\(size)\(fps) FPS  ·  drop \(reading.dropped)"
         var status = state
         if running && !live { status += " · No fresh frames" }
-        if live && (reading.width != selectedMode.width || reading.height != selectedMode.height) {
+        if network == nil && live
+            && (reading.width != selectedMode.width || reading.height != selectedMode.height)
+        {
             status += " · WARNING: actual frame size differs"
         }
         if let saved = savedFrames.first { status += " · Last frame: \(saved.lastPathComponent)" }
@@ -406,6 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         if let token = keyMonitor { NSEvent.removeMonitor(token) }
+        osd?.shutdown()
+        network?.shutdown()
         controller?.shutdown()
     }
 }
