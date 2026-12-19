@@ -37,14 +37,15 @@ xcode-select --install  # 若尚未安裝才需要執行
 | 回到即時影像 | Esc |
 | 在 Finder 顯示已儲存畫面 | Cmd+Shift+S |
 | 離開全螢幕 | F / Ctrl+Cmd+F |
-| 開關 fpvOS 的 HUD（`--rtp` 模式） | O |
+| 開關 fpvOS 的 HUD（fpvOS 來源） | O |
+| 在 USB 攝影機與 fpvOS 之間切換 | M / Cmd+T |
 | 結束程式 | Cmd+Q |
 
 USB 拔除後會停止擷取；重新插入會藉由裝置通知及每三秒的重試重新建立 session。模式切換也會重建 session，因此會有短暫黑畫面。
 
 ## fpvOS：相機的原始串流，加上接收機的 HUD（實驗）
 
-VRX Pro 刷了 [fpvOS](https://github.com/gehee/fpvOS) 之後沒有 USB 攝影機可用。fpvOS 的 `scripts/vrx-hevc.py` 改由 USB 網路送出相機的原始 H.265，加上 `--rtp` 就改為顯示它，不開 UVC 擷取：
+VRX Pro 刷了 [fpvOS](https://github.com/gehee/fpvOS) 之後沒有 USB 攝影機可用。fpvOS 的 `scripts/vrx-hevc.py` 改由 USB 網路送出相機的原始 H.265，fpvOS 來源顯示的就是它，不開 UVC 擷取。加上 `--rtp` 會以這個來源啟動；執行中可用 **M**、Cmd+T 或控制列的 Camera / fpvOS 切換：
 
 ```sh
 open "$PWD/UVC_Viewer.app" --args --rtp
@@ -54,6 +55,7 @@ python3 scripts/vrx-hevc.py --recommended --osd    # 在 fpvOS 的專案目錄�
 - `--rtp [埠]` 在 UDP 收 RTP/H.265（預設 5600，也就是 QGroundControl 會用的埠，請先結束它）。每一幀收齊後交給系統的硬體解碼器，解完立刻顯示。掉了封包的那一幀和之後到下一個關鍵幀為止都跳過，不顯示破圖。
 - fpvOS 那一側加上 `--osd` 時，接收機會把它畫在 HUD 圖層上的內容一併送出。Viewer 在 TCP 5602 接收（`--osd-port N`，0 表示不收）並疊在影像上，所以 HUD 和接收機自己螢幕上的一模一樣，影像則維持低延遲的原始串流。按 **O** 開關，停止傳來 3 秒後自動隱藏。
 - 模式切換、Reconnect 和「最後畫面」是 UVC 攝影機用的，這個模式下不使用。
+- 同一時間只有一個來源在運作。切到攝影機時會關閉兩個埠，這段時間 QGroundControl 可以使用 UDP 5600；切回來會重新開啟，影像在下一個關鍵幀恢復。`--rtp 埠` 和 `--osd-port N` 設定的埠，之後切換時同樣適用。
 - `--rtp-dump 路徑` 把顯示過的每一幀存成 Annex B 串流，用來和別的解碼器比對（`ffmpeg -f hevc -i 路徑`）。
 
 HUD 的傳輸格式寫在 `Sources/OSDOverlay.swift` 和 fpvOS 的 `scripts/vrx-rtp/osd.go` 開頭，兩邊的版本必須一致。以 720p60 相機在桌上測過：兩分鐘錄影的每一幀都有顯示，開關 HUD 時流暢度和本程式的 CPU 使用（約一顆核心的 7%）沒有差別。尚未在解鎖飛行時測過。

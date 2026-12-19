@@ -4,10 +4,18 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private var controller: CaptureController!
-    // --rtp [PORT]: fpvOS's H.265 over RTP in place of the UVC camera. The capture
-    // controller then exists and is never started.
+    // fpvOS's H.265 over RTP in place of the UVC camera: from the start with --rtp [PORT],
+    // and by switching (M). One source runs at a time; this one is made anew for each use,
+    // and the capture controller is stopped meanwhile.
     private var network: RTPVideoSource?
     private var osd: OSDOverlay?
+    private var rtpPort: UInt16 = 5600
+    private var osdPort: UInt16 = 5602  // 0: no HUD
+    private var rtpDump: String?
+    private var fpvInUse: Bool?  // nil until the first source is started
+    private lazy var cameraLayer = PreviewView.captureLayer(session: controller.session)
+    private var sources: NSSegmentedControl!
+    private var reconnect: NSButton!
     private var meter: FrameMeter { network?.meter ?? controller.meter }
     private var preview: PreviewView!
     private var controls: NSStackView!
@@ -43,10 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let i = args.firstIndex(of: key), i + 1 < args.count else { return nil }
             return args[i + 1]
         }
-        if args.contains("--rtp") {
-            network = RTPVideoSource(
-                port: value("--rtp").flatMap { UInt16($0) } ?? 5600, dumpTo: value("--rtp-dump"))
-        }
+        rtpPort = value("--rtp").flatMap { UInt16($0) } ?? 5600
+        osdPort = value("--osd-port").flatMap { UInt16($0) } ?? 5602
+        rtpDump = value("--rtp-dump")
         controller = CaptureController(
             deviceID: value("--device-id"), deviceName: value("--device-name"),
             settleSeconds: value("--settle-seconds").flatMap(Double.init) ?? 20)
@@ -57,14 +64,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         makeWindow()
         makeMenu()
         updateLastFrameButton()
-        let stateChanged: (String, Bool) -> Void = { [weak self] message, running in
-            guard let self = self else { return }
-            self.state = message
-            self.running = running
-            self.refresh()
+        // A source that was switched away from may still have a message on its way.
+        controller.onState = { [weak self] message, running in
+            guard let self = self, self.network == nil else { return }
+            self.stateChanged(message, running)
         }
-        controller.onState = stateChanged
-        network?.onState = stateChanged
         controller.meter.lastFrame.onSaved = { [weak self] urls in self?.lastFrameSaved(urls) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self, event.window === self.window,
@@ -94,6 +98,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case "l":
                 self.toggleFrameViewer()
                 return nil
+            case "m":
+                self.switchSource()
+                return nil
             case "o":
                 guard let osd = self.osd else { return event }
                 osd.enabled.toggle()
@@ -106,40 +113,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let uiTimer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(uiTimer, forMode: .common)
         timer = uiTimer
-        if network != nil {
-            // fpvOS's HUD comes beside the video, on TCP (--osd-port, 0 for none).
-            let port = value("--osd-port").flatMap { UInt16($0) } ?? 5602
-            if port != 0 {
-                osd = OSDOverlay(port: port, layer: preview.overlay)
-                osd?.start()
-            }
-        }
         window.makeKeyAndOrderFront(nil)
         if !args.contains("--no-activate") { NSApp.activate(ignoringOtherApps: true) }
-        if let network = network { network.start() } else { controller.start() }
+        use(fpv: args.contains("--rtp"))
+    }
+    private func stateChanged(_ message: String, _ running: Bool) {
+        state = message
+        self.running = running
+        refresh()
+    }
+    @objc private func switchSource() { use(fpv: network == nil) }
+    @objc private func sourceChanged(_ sender: NSSegmentedControl) { use(fpv: sender.selectedSegment == 1) }
+    // Stops the source that runs, if any, and starts the other. At launch neither runs.
+    private func use(fpv: Bool) {
+        guard fpvInUse != fpv else { return }
+        if fpvInUse == true {
+            osd?.shutdown()
+            osd = nil
+            network?.shutdown()
+            network = nil
+        } else if fpvInUse == false {
+            controller.shutdown()
+        }
+        fpvInUse = fpv
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        preview.overlay.isHidden = true
+        preview.overlay.contents = nil
+        CATransaction.commit()
+        running = false
+        state = "Starting…"
+        if fpv {
+            let source = RTPVideoSource(port: rtpPort, dumpTo: rtpDump)
+            rtpDump = nil  // the first use's pictures: another would write over them
+            source.onState = { [weak self, weak source] message, running in
+                guard let self = self, self.network === source else { return }
+                self.stateChanged(message, running)
+            }
+            network = source
+            preview.show(source.display)
+            // fpvOS's HUD comes beside the video, on TCP (--osd-port, 0 for none).
+            if osdPort != 0 {
+                osd = OSDOverlay(port: osdPort, layer: preview.overlay)
+                osd?.start()
+            }
+            source.start()
+        } else {
+            preview.show(cameraLayer)
+            controller.start()
+        }
+        window.title = fpv ? "UVC_Viewer · fpvOS" : "UVC_Viewer · Caddx Ascent"
+        sources.selectedSegment = fpv ? 1 : 0
+        // The camera's modes and its USB connection: not the network stream's.
+        modes.isHidden = fpv
+        reconnect.isHidden = fpv
+        refresh()
     }
     private func makeWindow() {
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
-        window.title = network == nil ? "UVC_Viewer · Caddx Ascent" : "UVC_Viewer · fpvOS"
+        window.title = "UVC_Viewer"
         window.minSize = NSSize(width: 680, height: 360)
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.delegate = self
         window.center()
         let root = NSView()
         window.contentView = root
-        preview = network.map { PreviewView(layer: $0.display) } ?? PreviewView(session: controller.session)
+        preview = PreviewView(layer: cameraLayer)
         preview.setLive(false)
+        sources = NSSegmentedControl(
+            labels: ["Camera", "fpvOS"], trackingMode: .selectOne,
+            target: self, action: #selector(sourceChanged(_:)))
+        sources.toolTip = "USB camera, or fpvOS's video over the USB network (M)"
         modes = NSSegmentedControl(
             labels: Mode.allCases.map { $0.title }, trackingMode: .selectOne,
             target: self, action: #selector(modeChanged(_:)))
         modes.selectedSegment = 0
-        let reconnect = NSButton(title: "Reconnect", target: self, action: #selector(reconnectCamera))
-        // The camera's modes and its USB connection: not the network stream's.
-        modes.isHidden = network != nil
-        reconnect.isHidden = network != nil
+        reconnect = NSButton(title: "Reconnect", target: self, action: #selector(reconnectCamera))
         let full = NSButton(title: "Full Screen", target: self, action: #selector(fullscreen))
         lastFrameButton = NSButton(title: "Last Frame", target: self, action: #selector(toggleFrameViewer))
         lastFrameButton.imagePosition = .imageLeading
@@ -152,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stateLabel.lineBreakMode = .byTruncatingTail
         stateLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let spacer = NSView()
-        let toolbar = NSStackView(views: [modes, reconnect, full, lastFrameButton, spacer, meterLabel])
+        let toolbar = NSStackView(views: [sources, modes, reconnect, full, lastFrameButton, spacer, meterLabel])
         toolbar.orientation = .horizontal
         toolbar.alignment = .centerY
         toolbar.spacing = 8
@@ -371,6 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("720p / 60 FPS", #selector(selectFast), "1")
         add("1080p / 30 FPS", #selector(selectHD), "2")
         add("Reconnect camera", #selector(reconnectCamera), "r")
+        add("Switch Between Camera and fpvOS", #selector(switchSource), "t")
         viewMenu.addItem(.separator())
         add("Toggle Full Screen", #selector(fullscreen), "f", [.command, .control])
         add("Toggle Controls", #selector(toggleControls), "h", [.command, .shift])

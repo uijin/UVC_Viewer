@@ -35,7 +35,12 @@ final class CaptureController {
         if firstSeen?.id != device.uniqueID { firstSeen = (device.uniqueID, now) }
         return now - firstSeen!.at
     }
+    // Also after shutdown(), when the app comes back from its fpvOS source.
     func start() {
+        queue.sync {
+            closing = false
+            lastState = ""
+        }
         let nc = NotificationCenter.default
         for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
             observers.append(

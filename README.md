@@ -28,11 +28,12 @@ Allow camera access when prompted. To change the permission later, open **System
 | Browse newer or older saved frames | ← or → |
 | Return to live video from a saved frame | Esc |
 | Reveal saved frames in Finder | ⇧⌘S |
-| Show or hide fpvOS's HUD (`--rtp` mode) | O |
+| Show or hide fpvOS's HUD (fpvOS source) | O |
+| Switch between the USB camera and fpvOS | M or ⌘T |
 
 ## fpvOS: the camera's own stream, with the receiver's HUD (experimental)
 
-On a VRX Pro running [fpvOS](https://github.com/gehee/fpvOS) there is no USB camera. fpvOS's `scripts/vrx-hevc.py` sends the camera's own H.265 over the USB network instead, and `--rtp` shows that in place of the UVC capture:
+On a VRX Pro running [fpvOS](https://github.com/gehee/fpvOS) there is no USB camera. fpvOS's `scripts/vrx-hevc.py` sends the camera's own H.265 over the USB network instead, and the fpvOS source shows that in place of the UVC capture. `--rtp` starts the viewer on it; **M**, ⌘T or the Camera / fpvOS control switches while it runs:
 
 ```sh
 open "$PWD/UVC_Viewer.app" --args --rtp
@@ -42,6 +43,7 @@ python3 scripts/vrx-hevc.py --recommended --osd    # in the fpvOS checkout
 - `--rtp [PORT]` listens for RTP/H.265 on UDP (5600 by default, where QGroundControl would listen: quit it first). Each whole picture goes to the system's hardware decoder and is shown at once. A picture with a lost packet is skipped, with everything up to the next keyframe.
 - With `--osd` on the fpvOS side, the receiver also sends what it draws on its HUD plane. The viewer takes it on TCP 5602 (`--osd-port N`, 0 for none) and lays it over the video, so the HUD is the one the receiver's own screen shows while the video stays the low-latency original. **O** turns it on and off. It hides by itself three seconds after it stops coming.
 - The mode buttons, Reconnect and the saved last frame belong to the UVC camera and are not used here.
+- One source runs at a time. Switching to the camera closes both ports, so QGroundControl can have UDP 5600 meanwhile; switching back opens them again and video returns with the next keyframe. `--rtp PORT` and `--osd-port N` set the ports for a later switch too.
 - `--rtp-dump PATH` writes every picture that was shown as an Annex B stream, to check the receiver against another decoder (`ffmpeg -f hevc -i PATH`).
 
 The HUD's wire format is described at the top of `Sources/OSDOverlay.swift` and of fpvOS's `scripts/vrx-rtp/osd.go`; the two must be the same version. Tested with a 720p60 camera on the bench: every picture of a two-minute recording shown, and no difference in smoothness or in this app's CPU use (about 7 % of one core) between HUD on and off. Not tested in armed flight.
