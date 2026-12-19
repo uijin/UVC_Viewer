@@ -31,8 +31,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastFrameButton: NSButton!
     private var browse: [URL] = []
     private var browseIndex = 0
+    // Held from launch to quit: live video with no keyboard or mouse use must not
+    // let the display dim or sleep, nor the app be slowed as idle.
+    private var awake: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        awake = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Showing live video")
         let args = CommandLine.arguments
         func value(_ key: String) -> String? {
             guard let i = args.firstIndex(of: key), i + 1 < args.count else { return nil }
@@ -441,5 +446,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         osd?.shutdown()
         network?.shutdown()
         controller?.shutdown()
+        awake.map(ProcessInfo.processInfo.endActivity)
     }
 }
