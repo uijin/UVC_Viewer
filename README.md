@@ -30,6 +30,8 @@ Allow camera access when prompted. To change the permission later, open **System
 | Reveal saved frames in Finder | ⇧⌘S |
 | Show or hide fpvOS's HUD (fpvOS source) | O |
 | Switch between the USB camera and fpvOS | M or ⌘T |
+| Send keys to the fpvOS receiver, on or off | K or ⌘K |
+| With that on: the receiver's up / left / down / right, OK, back, record | W A S D, E, Q, R |
 
 ## fpvOS: the camera's own stream, with the receiver's HUD (experimental)
 
@@ -42,6 +44,7 @@ python3 scripts/vrx-hevc.py --recommended --osd    # in the fpvOS checkout
 
 - `--rtp [PORT]` listens for RTP/H.265 on UDP (5600 by default, where QGroundControl would listen: quit it first). Each whole picture goes to the system's hardware decoder and is shown at once. A picture with a lost packet is skipped, with everything up to the next keyframe.
 - With `--osd` on the fpvOS side, the receiver also sends what it draws on its HUD plane. The viewer takes it on TCP 5602 (`--osd-port N`, 0 for none) and lays it over the video, so the HUD is the one the receiver's own screen shows while the video stays the low-latency original. **O** turns it on and off. It hides by itself three seconds after it stops coming.
+- The receiver's menu is drawn on that HUD, and the keyboard can work it in place of the receiver's buttons. **K** turns this on (it is off at first, so that a key touched in flight opens no menu); the status line then says RECEIVER KEYS ON. **W A S D** move and repeat while held, **E** is OK (on the live picture it opens the menu), **Q** is back, **R** starts or stops a recording. The keys go back along the HUD's connection, so they need `--osd`. BIND is left to the real button. Keys are read by their place on the keyboard, so an input method in use does not matter.
 - The mode buttons, Reconnect and the saved last frame belong to the UVC camera and are not used here.
 - One source runs at a time. Switching to the camera closes both ports, so QGroundControl can have UDP 5600 meanwhile; switching back opens them again and video returns with the next keyframe. `--rtp PORT` and `--osd-port N` set the ports for a later switch too.
 - `--rtp-dump PATH` writes every picture that was shown as an Annex B stream, to check the receiver against another decoder (`ffmpeg -f hevc -i PATH`).

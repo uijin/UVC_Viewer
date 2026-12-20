@@ -40,6 +40,7 @@ final class OSDOverlay {
     // Read on the main thread to hide a HUD that stopped coming.
     private let lock = NSLock()
     private var lastPicture: Double?
+    private var hasSender = false
     var enabled = true
 
     init(port: UInt16, layer: CALayer) {
@@ -97,10 +98,24 @@ final class OSDOverlay {
         }
     }
 
+    // A press for the receiver's menu, back along the HUD's connection: one byte, as fpvOS's
+    // scripts/vrx-rtp/keys.go lists them. False: no sender is connected to take it.
+    func send(key: UInt8) -> Bool {
+        lock.lock()
+        let connected = hasSender
+        lock.unlock()
+        guard connected else { return false }
+        queue.async { [weak self] in
+            self?.connection?.send(content: Data([key]), completion: .contentProcessed { _ in })
+        }
+        return true
+    }
+
     // One sender at a time: a new one replaces the one before.
     private func accept(_ new: NWConnection) {
         connection?.cancel()
         connection = new
+        setSender(true)
         width = 0  // its first picture is whole
         height = 0
         fpvLog("UVC_Viewer OSD: HUD from %@", "\(new.endpoint)")
@@ -156,7 +171,15 @@ final class OSDOverlay {
     private func ended(_ from: NWConnection, _ error: NWError?) {
         fpvLog("UVC_Viewer OSD: the HUD's sender went away%@", error.map { " (\($0))" } ?? "")
         from.cancel()
-        if from === connection { connection = nil }
+        if from === connection {
+            connection = nil
+            setSender(false)
+        }
+    }
+    private func setSender(_ connected: Bool) {
+        lock.lock()
+        hasSender = connected
+        lock.unlock()
     }
 
     private func picture(flags: UInt8, width: Int, height: Int, runs: Data) {
@@ -208,6 +231,7 @@ final class OSDOverlay {
             fpvLog("UVC_Viewer OSD: a HUD picture with a run outside it, closing")
             connection?.cancel()
             connection = nil
+            setSender(false)
             self.width = 0
             return
         }

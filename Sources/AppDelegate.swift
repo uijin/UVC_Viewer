@@ -13,6 +13,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var osdPort: UInt16 = 5602  // 0: no HUD
     private var rtpDump: String?
     private var fpvInUse: Bool?  // nil until the first source is started
+    // K: the keys below go to the receiver, for its menu, in place of its own buttons. Off
+    // until asked for: a key touched in flight must not open a menu over the video.
+    private var receiverKeys = false
+    // By the key's place on the keyboard, not its letter: an input method changes the letter.
+    private static let receiverKey: [UInt16: (byte: UInt8, repeats: Bool)] = [
+        13: (UInt8(ascii: "u"), true), 1: (UInt8(ascii: "d"), true),  // W S
+        0: (UInt8(ascii: "l"), true), 2: (UInt8(ascii: "r"), true),  // A D
+        14: (UInt8(ascii: "e"), false),  // E: OK
+        12: (UInt8(ascii: "b"), false),  // Q: back
+        15: (UInt8(ascii: "c"), false),  // R: REC
+    ]
     private lazy var cameraLayer = PreviewView.captureLayer(session: controller.session)
     private var sources: NSSegmentedControl!
     private var reconnect: NSButton!
@@ -88,20 +99,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 default: break
                 }
             }
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "f":
+            if self.receiverKeys, let key = AppDelegate.receiverKey[event.keyCode] {
+                // A held direction repeats, as on the receiver's own buttons; nothing else does.
+                if !event.isARepeat || key.repeats, self.osd?.send(key: key.byte) != true {
+                    self.showToast("No HUD connection — run scripts/vrx-hevc.py with --osd")
+                }
+                return nil
+            }
+            switch event.keyCode {
+            case 3:  // F
                 self.fullscreen()
                 return nil
-            case "h":
+            case 4:  // H
                 self.toggleControls()
                 return nil
-            case "l":
+            case 37:  // L
                 self.toggleFrameViewer()
                 return nil
-            case "m":
+            case 46:  // M
                 self.switchSource()
                 return nil
-            case "o":
+            case 40:  // K
+                self.toggleReceiverKeys()
+                return nil
+            case 31:  // O
                 guard let osd = self.osd else { return event }
                 osd.enabled.toggle()
                 osd.refresh()
@@ -123,6 +144,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refresh()
     }
     @objc private func switchSource() { use(fpv: network == nil) }
+    @objc private func toggleReceiverKeys() {
+        guard fpvInUse == true else {
+            showToast("Receiver keys are for the fpvOS source (M)")
+            return
+        }
+        receiverKeys.toggle()
+        showToast(
+            receiverKeys
+                ? "Receiver keys on — WASD move · E OK · Q back · R record · K off" : "Receiver keys off")
+        refresh()
+    }
     @objc private func sourceChanged(_ sender: NSSegmentedControl) { use(fpv: sender.selectedSegment == 1) }
     // Stops the source that runs, if any, and starts the other. At launch neither runs.
     private func use(fpv: Bool) {
@@ -136,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             controller.shutdown()
         }
         fpvInUse = fpv
+        receiverKeys = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         preview.overlay.isHidden = true
@@ -424,6 +457,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("1080p / 30 FPS", #selector(selectHD), "2")
         add("Reconnect camera", #selector(reconnectCamera), "r")
         add("Switch Between Camera and fpvOS", #selector(switchSource), "t")
+        add("Send Keys to the fpvOS Receiver", #selector(toggleReceiverKeys), "k")
         viewMenu.addItem(.separator())
         add("Toggle Full Screen", #selector(fullscreen), "f", [.command, .control])
         add("Toggle Controls", #selector(toggleControls), "h", [.command, .shift])
@@ -488,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         {
             status += " · WARNING: actual frame size differs"
         }
+        if receiverKeys { status += " · RECEIVER KEYS ON (K)" }
         if let saved = savedFrames.first { status += " · Last frame: \(saved.lastPathComponent)" }
         stateLabel.stringValue = status
         stateLabel.toolTip = status
