@@ -11,9 +11,10 @@ import QuartzCore
 // other pixel, and only the runs that are not transparent. This listens for it on TCP and
 // shows each picture in a layer above the video.
 //
-// One picture, little-endian: "FOSD", version 2, flags, 0, 0, width u16, height u16,
+// One picture, little-endian: "FOSD", version 3, flags, 0, 0, width u16, height u16,
 // number u32, payload bytes u32; then runs of row u16, column u16, pixels u16 and the pixels,
-// four bytes each (blue, green, red, alpha, colour multiplied by alpha).
+// four bytes each (blue, green, red, alpha, colour multiplied by alpha). A count with 0x8000
+// set is that many pixels all alike, and one pixel follows instead of all of them.
 //
 // A row is cut into cells of 32 pixels and no run crosses from one into the next. Without a
 // flag the picture is whole: what no run covers is transparent. Flag 2: it is the picture
@@ -131,7 +132,7 @@ final class OSDOverlay {
                 return
             }
             let bytes = [UInt8](head)
-            guard bytes[0] == 0x46, bytes[1] == 0x4f, bytes[2] == 0x53, bytes[3] == 0x44, bytes[4] == 2
+            guard bytes[0] == 0x46, bytes[1] == 0x4f, bytes[2] == 0x53, bytes[3] == 0x44, bytes[4] == 3
             else {
                 fpvLog("UVC_Viewer OSD: not a HUD picture this version reads (fpvOS and UVC_Viewer must match), closing")
                 from.cancel()
@@ -261,8 +262,19 @@ final class OSDOverlay {
             while at + 6 <= source.count {
                 let y = Int(source[at]) | Int(source[at + 1]) << 8
                 let x = Int(source[at + 2]) | Int(source[at + 3]) << 8
-                let count = Int(source[at + 4]) | Int(source[at + 5]) << 8
+                var count = Int(source[at + 4]) | Int(source[at + 5]) << 8
                 at += 6
+                if count & 0x8000 != 0 {
+                    // So many pixels like the one that follows: a menu's dim, mostly.
+                    count &= 0x7fff
+                    guard count > 0, y < height, x + count <= width, at + 4 <= source.count else {
+                        valid = false
+                        return
+                    }
+                    memset_pattern4(base + y * rowBytes + x * 4, source.baseAddress! + at, count * 4)
+                    at += 4
+                    continue
+                }
                 guard y < height, x + count <= width, at + count * 4 <= source.count else {
                     valid = false
                     return
