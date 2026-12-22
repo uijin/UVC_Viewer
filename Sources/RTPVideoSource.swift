@@ -3,7 +3,7 @@ import CoreMedia
 import Darwin
 import Foundation
 
-// fpvOS: the camera's own H.265 as RTP (RFC 7798, payload type 96) on UDP, as fpvOS's
+// fpvOS: the camera's own H.265 as RTP (RFC 7798, a dynamic payload type) on UDP, as fpvOS's
 // scripts/vrx-hevc.py --recommended sends it from an Ascent VRX Pro to the port where
 // QGroundControl would listen. Whole pictures go to the display layer, which decodes them and
 // shows each at once: the sender has already paced them.
@@ -129,7 +129,9 @@ final class RTPVideoSource {
 
     private func packet(_ p: ArraySlice<UInt8>) {
         let base = p.startIndex
-        guard p.count >= 14, p[base] >> 6 == 2, p[base + 1] & 0x7f == 96 else { return }
+        // Any dynamic payload type: which one stands for H.265 is the sender's choice. fpvOS
+        // sends 96, OpenIPC's stream as wfb-ng passes it on 97.
+        guard p.count >= 14, p[base] >> 6 == 2, (96...127).contains(p[base + 1] & 0x7f) else { return }
         var offset = 12 + 4 * Int(p[base] & 0x0f)
         if p[base] & 0x10 != 0 {  // a header extension
             guard p.count >= offset + 4 else { return }
