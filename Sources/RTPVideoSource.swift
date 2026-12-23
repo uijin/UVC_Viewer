@@ -33,6 +33,9 @@ final class RTPVideoSource {
     private var stamp: UInt32?
     private var nextSequence: UInt16?
     private var awaitingKeyframe = true
+    // QuadRF's analog picture, a line to a datagram, on the same port (LineStream).
+    private lazy var lineStream = LineStream(display: display, meter: meter)
+    private var showingLines = false
 
     private var shown = 0, lostPackets = 0, skipped = 0
     private var reportedAt = 0.0
@@ -113,6 +116,7 @@ final class RTPVideoSource {
             if count <= 0 { break }
             packet(datagram[0..<count])
         }
+        lineStream.flush()
         let now = ProcessInfo.processInfo.systemUptime
         if now - reportedAt >= 5 {
             if reportedAt > 0 {
@@ -120,6 +124,7 @@ final class RTPVideoSource {
                     "UVC_Viewer RTP: %d pictures shown, %d skipped, %d packets lost in the last 5 s",
                     shown, skipped, lostPackets)
             }
+            if let text = lineStream.report() { fpvLog("UVC_Viewer lines: %@", text) }
             reportedAt = now
             shown = 0
             skipped = 0
@@ -127,8 +132,29 @@ final class RTPVideoSource {
         }
     }
 
+    // The display layer takes one kind of picture at a time: when the sender changes between
+    // H.265 and QuadRF's lines, what it holds of the other kind is let go.
+    private func showing(lines: Bool) {
+        if lines != showingLines {
+            showingLines = lines
+            display.sampleBufferRenderer.flush()
+            awaitingKeyframe = true
+            format = nil  // so that the H.265 stream is announced again when it is back
+        }
+        if lines, lineStream.size.width > 0 {
+            publish(
+                "QuadRF analog video, line by line, on UDP \(port): \(lineStream.size.width)×\(lineStream.size.height)",
+                running: true)
+        }
+    }
+
     private func packet(_ p: ArraySlice<UInt8>) {
         let base = p.startIndex
+        // "Q": not an RTP packet, whose first byte is 0x80 to 0xBF.
+        if p.count >= 24, p[base] == 0x51 {
+            if lineStream.take(p) { showing(lines: true) }
+            return
+        }
         // Any dynamic payload type: which one stands for H.265 is the sender's choice. fpvOS
         // sends 96, OpenIPC's stream as wfb-ng passes it on 97.
         guard p.count >= 14, p[base] >> 6 == 2, (96...127).contains(p[base + 1] & 0x7f) else { return }
@@ -140,6 +166,7 @@ final class RTPVideoSource {
         var end = p.count
         if p[base] & 0x20 != 0 { end -= Int(p[base + end - 1]) }  // padding
         guard end - offset >= 2 else { return }
+        showing(lines: false)
         let marker = p[base + 1] & 0x80 != 0
         let sequence = UInt16(p[base + 2]) << 8 | UInt16(p[base + 3])
         let time =
